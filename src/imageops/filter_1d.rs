@@ -71,7 +71,7 @@ where
     assert_eq!(image.len(), N * image_size.width * image_size.height);
     let image = image.as_chunks::<N>().0;
 
-    let pad_w = (kernel_size.width / 2).max(1);
+    let pad_w = kernel_size.width / 2;
 
     let arena_width = image_size.width.safe_add(pad_w * 2)?.safe_mul(N)?;
     assert_eq!(row_buffer.len(), arena_width);
@@ -80,8 +80,10 @@ where
     let source_row = &image[source_y * image_size.width..][..image_size.width];
     row_buffer[pad_w..(pad_w + image_size.width)].copy_from_slice(source_row);
 
-    row_buffer[..pad_w].fill(*source_row.first().unwrap());
-    row_buffer[image_size.width + pad_w..].fill(*source_row.last().unwrap());
+    if pad_w > 0 {
+        row_buffer[..pad_w].fill(*source_row.first().unwrap());
+        row_buffer[image_size.width + pad_w..].fill(*source_row.last().unwrap());
+    }
 
     Ok(())
 }
@@ -509,7 +511,7 @@ where
     i32: AsPrimitive<I>,
     f64: AsPrimitive<T>,
 {
-    let pad_w = (row_kernel.len() / 2).max(1);
+    let pad_w = row_kernel.len() / 2;
 
     let arena_width = image_size
         .width
@@ -539,6 +541,16 @@ where
 
     // Blurring horizontally R0
     filter_symmetric_row::<T, I, N>(&row_buffer, &mut buffer[..full_width], row_kernel);
+
+    if half_kernel == 0 {
+        filter_symmetric_column::<T, I>(
+            &[&buffer[..full_width]],
+            &mut destination[..full_width],
+            image_size,
+            column_kernel,
+            N,
+        );
+    }
 
     // Distribute R0 up to half of kernel into a ring
     let (src_row, rest) = buffer.split_at_mut(full_width);
@@ -621,7 +633,7 @@ fn filter_2d_separable<T, F, I, const N: usize>(
 ) -> Result<(), ImageError>
 where
     T: Copy + AsPrimitive<F> + Default + Send + Sync + KernelTransformer<F, I> + AsPrimitive<I>,
-    F: Default + 'static + Copy,
+    F: Default + PartialEq + 'static + Copy,
     I: ToStorage<T>
         + Mul<I, Output = I>
         + Add<I, Output = I>
@@ -645,6 +657,9 @@ where
             LimitErrorKind::DimensionError,
         )));
     }
+    if image_size.width == 0 || image_size.height == 0 {
+        return Ok(());
+    }
 
     assert_ne!(row_kernel.len() & 1, 0, "Row kernel length must be odd");
     assert_ne!(
@@ -665,7 +680,12 @@ where
     scanned_row_kernel = prepare_symmetric_kernel(&scanned_row_kernel);
     scanned_column_kernel = prepare_symmetric_kernel(&scanned_column_kernel);
 
-    if scanned_row_kernel.is_empty() && scanned_column_kernel.is_empty() {
+    let is_identity = |scanned: &[I], orig: &[F]| {
+        scanned.is_empty() || (scanned.len() == 1 && orig[orig.len() / 2] == 1i32.as_())
+    };
+    if is_identity(&scanned_row_kernel, row_kernel)
+        && is_identity(&scanned_column_kernel, column_kernel)
+    {
         destination.copy_from_slice(image);
         return Ok(());
     }
@@ -680,7 +700,7 @@ where
         );
     }
 
-    let pad_w = (scanned_row_kernel.len() / 2).max(1);
+    let pad_w = scanned_row_kernel.len() / 2;
 
     let arena_width = image_size.width * N + pad_w * 2 * N;
     let mut row_buffer = vec![T::default(); arena_width];
@@ -950,4 +970,121 @@ pub(crate) fn filter_2d_sep_plane_u16(
         row_kernel,
         column_kernel,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::imageops::{blur, blur_advanced, GaussianBlurParameters};
+    use crate::images::buffer::{Gray16Image, Gray32FImage};
+    use crate::{DynamicImage, GrayImage, Luma, Rgba, RgbaImage};
+
+    #[test]
+    fn blur_kernel_size_1_preserves_image() {
+        let img = GrayImage::from_fn(4, 3, |x, y| Luma([(10 + x + 4 * y) as u8]));
+        assert_eq!(blur(&img, 0.05).as_raw(), img.as_raw());
+        assert_eq!(blur(&img, 0.4).as_raw(), img.as_raw());
+        assert_eq!(
+            blur_advanced(&img, GaussianBlurParameters::new_from_radius(0.5)).as_raw(),
+            img.as_raw()
+        );
+        assert_eq!(
+            blur_advanced(&img, GaussianBlurParameters::new_from_sigma(0.0)).as_raw(),
+            img.as_raw()
+        );
+    }
+
+    #[test]
+    fn blur_kernel_size_1_edge_dimensions() {
+        for (w, h) in [(4, 1), (1, 3), (1, 1)] {
+            let img = GrayImage::from_fn(w, h, |x, y| Luma([(10 + x + w * y) as u8]));
+            assert_eq!(blur(&img, 0.4).as_raw(), img.as_raw(), "{w}x{h}");
+            assert_eq!(
+                blur_advanced(&img, GaussianBlurParameters::new_from_radius(0.5)).as_raw(),
+                img.as_raw(),
+                "{w}x{h} radius 0.5"
+            );
+        }
+    }
+
+    #[test]
+    fn blur_kernel_size_1_dynamic_images() {
+        let luma8 = DynamicImage::ImageLuma8(GrayImage::from_fn(4, 3, |x, y| {
+            Luma([(10 + x + 4 * y) as u8])
+        }));
+        assert_eq!(luma8.blur(0.4).as_bytes(), luma8.as_bytes());
+
+        let rgba8 = DynamicImage::ImageRgba8(RgbaImage::from_fn(4, 3, |x, y| {
+            Rgba([
+                (10 + x * 10) as u8,
+                (20 + y * 20) as u8,
+                (30 + x + y) as u8,
+                255,
+            ])
+        }));
+        assert_eq!(
+            rgba8
+                .blur_advanced(GaussianBlurParameters::new_from_radius(0.5))
+                .as_bytes(),
+            rgba8.as_bytes()
+        );
+
+        let luma16 = DynamicImage::ImageLuma16(Gray16Image::from_fn(4, 3, |x, y| {
+            if x == 3 && y == 2 {
+                Luma([u16::MAX])
+            } else {
+                Luma([(1000 + x * 500 + y * 2000) as u16])
+            }
+        }));
+        assert_eq!(luma16.blur(0.4).as_bytes(), luma16.as_bytes());
+
+        let luma32f = DynamicImage::ImageLuma32F(Gray32FImage::from_fn(4, 3, |x, y| {
+            Luma([(10 + x + 4 * y) as f32])
+        }));
+        assert_eq!(luma32f.blur(0.4).as_bytes(), luma32f.as_bytes());
+    }
+
+    #[test]
+    fn blur_anisotropic_kernel_size_1_does_not_shift_or_zero() {
+        // Horizontal kernel size 1, vertical kernel size 3 (ring queue path).
+        let h_grad = GrayImage::from_fn(5, 4, |x, _| Luma([(x * 40) as u8]));
+        let blurred_y = blur_advanced(
+            &h_grad,
+            GaussianBlurParameters::new_anisotropic_kernel_size(1.0, 3.0),
+        );
+        assert_eq!(blurred_y.as_raw(), h_grad.as_raw());
+
+        // Horizontal kernel size 3, vertical kernel size 1 (ring queue path).
+        let v_grad = GrayImage::from_fn(5, 4, |_, y| Luma([(y * 40) as u8]));
+        let blurred_x = blur_advanced(
+            &v_grad,
+            GaussianBlurParameters::new_anisotropic_kernel_size(3.0, 1.0),
+        );
+        assert_eq!(blurred_x.as_raw(), v_grad.as_raw());
+
+        // Horizontal kernel size 1, vertical kernel size 57 (non-ring-queue path).
+        let blurred_y_large = blur_advanced(
+            &h_grad,
+            GaussianBlurParameters::new_anisotropic_kernel_size(1.0, 57.0),
+        );
+        assert_eq!(blurred_y_large.as_raw(), h_grad.as_raw());
+    }
+
+    #[test]
+    fn filter_2d_sep_non_unit_size_1_kernels() {
+        let image = [10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0];
+        let expected = [5.0f32, 10.0, 15.0, 20.0, 25.0, 30.0];
+        let size = FilterImageSize {
+            width: 3,
+            height: 2,
+        };
+
+        let mut dst_row = vec![0.0f32; image.len()];
+        filter_2d_sep_plane_f32(&image, &mut dst_row, size, &[0.5], &[1.0]).unwrap();
+        assert_eq!(dst_row, expected);
+
+        let mut dst_col = vec![0.0f32; image.len()];
+        filter_2d_sep_plane_f32(&image, &mut dst_col, size, &[1.0], &[0.5]).unwrap();
+        assert_eq!(dst_col, expected);
+    }
 }
